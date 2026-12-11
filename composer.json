@@ -57,7 +57,7 @@
     "ext-pdo_sqlite": "*",
     "latte/latte": "^3.0",
     "nette/di": "^3.2.4",
-    "lsr/routing": "^0.3 || ^0.4 || ^0.5",
+    "lsr/routing": "^0.3 || ^0.4 || ^0.5 || ^0.6",
     "lsr/request": "^0.3",
     "lsr/db": "^0.3",
     "lsr/serializer": "^0.3",
