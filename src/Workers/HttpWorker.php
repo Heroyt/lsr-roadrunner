@@ -18,6 +18,7 @@ use Lsr\Interfaces\RequestInterface;
 use Lsr\Logging\Logger;
 use Lsr\Orm\ModelRepository;
 use Lsr\Roadrunner\ErrorHandlers\HttpErrorHandler;
+use Lsr\Roadrunner\Lifecycle\IterationGuard;
 use Lsr\Roadrunner\Lifecycle\WorkerLifecycleHookInterface;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Nyholm\Psr7\Response;
@@ -55,6 +56,8 @@ class HttpWorker implements Worker
     private PSR7Worker $psr7;
     private ?RequestLifecycleHookInterface $requestLifecycleHook = null;
     private ?WorkerLifecycleHookInterface $workerLifecycleHook = null;
+    private ?IterationGuard $iterationGuard = null;
+    private bool $stopRequested = false;
     private ?ResponseInterface $response = null;
 
     private RequestFactoryInterface $requestFactory {
@@ -100,11 +103,20 @@ class HttpWorker implements Worker
         return $this;
     }
 
+    /**
+     * Resets per-request services and applies the memory guard after every iteration.
+     */
+    public function setIterationGuard(?IterationGuard $guard): static {
+        $this->iterationGuard = $guard;
+        return $this;
+    }
+
     public function run(): void {
         $request = null;
+        $this->stopRequested = false;
 
         try {
-            while (true) {
+            while ( ! $this->stopRequested) {
                 $this->response = null;
                 $iterationStarted = false;
                 if (isset($request)) {
@@ -239,6 +251,15 @@ class HttpWorker implements Worker
             $this->workerLifecycleHook?->afterIteration();
         } catch (Throwable) {
             // Lifecycle hooks must never affect worker execution.
+        }
+
+        try {
+            if ($this->iterationGuard?->afterIteration($this->logger)) {
+                // The response has been sent; leave the loop so RoadRunner replaces this worker.
+                $this->stopRequested = true;
+            }
+        } catch (Throwable) {
+            $this->stopRequested = true;
         }
     }
 

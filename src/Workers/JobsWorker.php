@@ -7,6 +7,7 @@ namespace Lsr\Roadrunner\Workers;
 use Lsr\Core\App;
 use Lsr\Logging\Logger;
 use Lsr\Orm\ModelRepository;
+use Lsr\Roadrunner\Lifecycle\IterationGuard;
 use Lsr\Roadrunner\Lifecycle\TaskLifecycleHookInterface;
 use Lsr\Roadrunner\Lifecycle\TaskLifecycleScopeInterface;
 use Lsr\Roadrunner\Lifecycle\WorkerLifecycleHookInterface;
@@ -15,6 +16,7 @@ use Lsr\Roadrunner\Tasks\TaskDispatcherInterface;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Spiral\RoadRunner\Jobs\Consumer;
+use Spiral\RoadRunner\Jobs\ConsumerInterface;
 use Spiral\RoadRunner\Jobs\Task\ReceivedTaskInterface;
 use Throwable;
 use Tracy\Debugger;
@@ -44,6 +46,8 @@ class JobsWorker implements Worker
     }
     private ?TaskLifecycleHookInterface $taskLifecycleHook = null;
     private ?WorkerLifecycleHookInterface $workerLifecycleHook = null;
+    private ?IterationGuard $iterationGuard = null;
+    private bool $stopRequested = false;
 
     public function __construct(
         protected readonly TaskSerializerInterface $serializer,
@@ -65,11 +69,24 @@ class JobsWorker implements Worker
         return $this;
     }
 
+    /**
+     * Resets per-task services and applies the memory guard after every task.
+     */
+    public function setIterationGuard(?IterationGuard $guard): static {
+        $this->iterationGuard = $guard;
+        return $this;
+    }
+
+    protected function createConsumer(): ConsumerInterface {
+        return new Consumer();
+    }
+
     public function run(): void {
-        $consumer = new Consumer();
+        $consumer = $this->createConsumer();
+        $this->stopRequested = false;
 
         try {
-            while ($task = $consumer->waitTask()) {
+            while ( ! $this->stopRequested && ($task = $consumer->waitTask())) {
                 try {
                     $this->handleTask($task);
                 } finally {
@@ -158,6 +175,15 @@ class JobsWorker implements Worker
             $this->workerLifecycleHook?->afterIteration();
         } catch (Throwable) {
             // Lifecycle hooks must never affect worker execution.
+        }
+
+        try {
+            if ($this->iterationGuard?->afterIteration($this->logger)) {
+                // The task has been handled; leave the loop so RoadRunner replaces this worker.
+                $this->stopRequested = true;
+            }
+        } catch (Throwable) {
+            $this->stopRequested = true;
         }
     }
 

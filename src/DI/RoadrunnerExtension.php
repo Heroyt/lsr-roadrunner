@@ -4,11 +4,18 @@ declare(strict_types=1);
 
 namespace Lsr\Roadrunner\DI;
 
+use Lsr\Caching\Cache;
 use Lsr\Logging\Logger;
 use Lsr\Roadrunner\ErrorHandlers\Http403ErrorHandler;
 use Lsr\Roadrunner\ErrorHandlers\Http404ErrorHandler;
 use Lsr\Roadrunner\ErrorHandlers\Http405ErrorHandler;
 use Lsr\Roadrunner\ErrorHandlers\Http500ErrorHandler;
+use Lsr\Roadrunner\Lifecycle\IterationGuard;
+use Lsr\Roadrunner\Lifecycle\MemoryGuard;
+use Lsr\Roadrunner\Lifecycle\ResettableInterface;
+use Lsr\Roadrunner\Lifecycle\Resetters\CacheStatisticsResetter;
+use Lsr\Roadrunner\Lifecycle\Resetters\ModelRepositoryResetter;
+use Lsr\Roadrunner\Lifecycle\ServiceResetter;
 use Lsr\Roadrunner\Server;
 use Lsr\Roadrunner\Tasks\Serializers\PhpTaskSerializer;
 use Lsr\Roadrunner\Tasks\Serializers\TaskSerializerInterface;
@@ -18,8 +25,11 @@ use Lsr\Roadrunner\Workers\JobsWorker;
 use Lsr\Roadrunner\Workers\Worker;
 use Nette;
 use Nette\DI\CompilerExtension;
+use Nette\DI\Container;
 use Nette\DI\Definitions\Reference;
 use Nette\DI\Definitions\ServiceDefinition;
+use Nette\DI\Definitions\Statement;
+use Nette\DI\InvalidConfigurationException;
 use Nette\PhpGenerator\Literal;
 use Nette\Schema\Expect;
 use Psr\Log\LoggerInterface;
@@ -36,11 +46,17 @@ use stdClass;
  *     logger: string|null,
  *     loggers: object{http: string|null, jobs: string|null},
  *     rpc: object{host: string, port: int},
- *     jobs: object{queue: string, serializer: TaskSerializerInterface|string}
+ *     jobs: object{queue: string, serializer: TaskSerializerInterface|string},
+ *     memoryGuard: float|int|false|null,
+ *     reset: object{builtin: bool, stopOnFailure: bool}
  *  }&stdClass $config
  */
 class RoadrunnerExtension extends CompilerExtension
 {
+    /** Tag of services that are reset after every iteration; the value is an optional method name. */
+    public const string TAG_RESET = 'roadrunner.reset';
+    private const string DEFAULT_RESET_METHOD = 'reset';
+
     public function getConfigSchema(): Nette\Schema\Schema {
         return Expect::structure(
             [
@@ -64,6 +80,17 @@ class RoadrunnerExtension extends CompilerExtension
                     [
                         'host' => Expect::string('tcp://localhost'),
                         'port' => Expect::int(6001),
+                    ],
+                ),
+                'memoryGuard' => Expect::anyOf(
+                    Expect::float()->min(0.0001)->max(1.0),
+                    false,
+                    null,
+                )->default(0.8),
+                'reset'   => Expect::structure(
+                    [
+                        'builtin'       => Expect::bool(true),
+                        'stopOnFailure' => Expect::bool(true),
                     ],
                 ),
                 'jobs'    => Expect::structure(
@@ -125,6 +152,27 @@ class RoadrunnerExtension extends CompilerExtension
             ->setType(JobsWorker::class)
             ->setTags(['lsr' => true, 'roadrunner' => true, 'jobs' => true]);
 
+
+        // Per-iteration housekeeping; the reset services are filled in beforeCompile()
+        $builder->addDefinition($this->prefix('reset.services'))
+            ->setType(ServiceResetter::class)
+            ->setFactory(ServiceResetter::class, ['@' . Container::class])
+            ->setAutowired(false)
+            ->setTags(['lsr' => true, 'roadrunner' => true]);
+        $builder->addDefinition($this->prefix('iterationGuard'))
+            ->setType(IterationGuard::class)
+            ->setFactory(
+                IterationGuard::class,
+                [
+                    '@' . $this->prefix('reset.services'),
+                    $this->config->memoryGuard === null || $this->config->memoryGuard === false
+                        ? null
+                        : new Statement(MemoryGuard::class, [(float) $this->config->memoryGuard]),
+                    $this->config->reset->stopOnFailure,
+                ],
+            )
+            ->setAutowired(false)
+            ->setTags(['lsr' => true, 'roadrunner' => true]);
 
         // Main server
         $builder->addDefinition($this->prefix('server'))
@@ -191,6 +239,7 @@ class RoadrunnerExtension extends CompilerExtension
 
     public function beforeCompile(): void {
         $builder = $this->getContainerBuilder();
+        $this->configureResetter();
         foreach (['http' => HttpWorker::class, 'jobs' => JobsWorker::class] as $purpose => $type) {
             $names = [$this->prefix('worker.' . $purpose)];
             $configuredWorker = $this->config->workers[$purpose] ?? null;
@@ -206,9 +255,58 @@ class RoadrunnerExtension extends CompilerExtension
                 ) {
                     // Inject after application replacements without changing their constructors.
                     $worker->addSetup('setLogger', [new Reference($this->prefix('logger.' . $purpose))]);
+                    $worker->addSetup('setIterationGuard', [new Reference($this->prefix('iterationGuard'))]);
                 }
             }
         }
+    }
+
+    /**
+     * Collects the services reset after each iteration: every service implementing {@see ResettableInterface}
+     * and every service tagged {@see self::TAG_RESET}. An explicit tag method wins over the interface.
+     */
+    private function configureResetter(): void {
+        $builder = $this->getContainerBuilder();
+
+        /** @var array<string,non-empty-string> $services */
+        $services = [];
+        foreach (array_keys($builder->findByType(ResettableInterface::class)) as $name) {
+            $services[(string) $name] = self::DEFAULT_RESET_METHOD;
+        }
+
+        foreach ($builder->findByTag(self::TAG_RESET) as $name => $value) {
+            $method = is_string($value) && $value !== '' ? $value : self::DEFAULT_RESET_METHOD;
+            $type = $builder->getDefinition((string) $name)->getType();
+            if ($type !== null && ! method_exists($type, $method)) {
+                throw new InvalidConfigurationException(
+                    sprintf(
+                        "Service '%s' is tagged '%s', but %s has no method %s().",
+                        $name,
+                        self::TAG_RESET,
+                        $type,
+                        $method,
+                    ),
+                );
+            }
+            $services[(string) $name] = $method;
+        }
+
+        $always = [];
+        if ($this->config->reset->builtin) {
+            if (
+                class_exists(Cache::class)
+                && property_exists(Cache::class, 'loadedKeys')
+                && property_exists(Cache::class, 'hit')
+                && property_exists(Cache::class, 'miss')
+            ) {
+                $always[] = new Statement(CacheStatisticsResetter::class);
+            }
+            $always[] = new Statement(ModelRepositoryResetter::class);
+        }
+
+        $definition = $builder->getDefinition($this->prefix('reset.services'));
+        assert($definition instanceof ServiceDefinition);
+        $definition->setFactory(ServiceResetter::class, ['@' . Container::class, $services, $always]);
     }
 
 }

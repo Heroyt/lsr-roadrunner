@@ -42,6 +42,71 @@ The default worker map is defined in [RoadrunnerExtension](src/DI/RoadrunnerExte
 
 The [HTTP worker](src/Workers/HttpWorker.php) converts incoming PSR requests using the application's `Lsr\Interfaces\RequestFactoryInterface`. The factory must return an LSR `RequestInterface`; the worker then sets that request on `App` and runs the application. The worker is long-lived, so application services must not assume that a new PHP process is created for every request. ORM instance caches are cleared between handled requests/tasks, but that does not reset arbitrary application state.
 
+## Per-request state and memory
+
+A worker is a long-lived PHP process, so a service that keeps state of one request (a debug-bar collector, a request registry, a buffer) leaks it into every later request. Two mechanisms keep this under control; both run after every HTTP request and every job, once the response has been sent or the task acknowledged.
+
+### Resettable services
+
+Implement [`Lsr\Roadrunner\Lifecycle\ResettableInterface`](src/Lifecycle/ResettableInterface.php) and the worker calls `reset()` after each iteration:
+
+```php
+final class RequestRegistry implements Lsr\Roadrunner\Lifecycle\ResettableInterface
+{
+    private array $entries = [];
+
+    public function reset(): void {
+        $this->entries = [];
+    }
+}
+```
+
+The extension finds such services by type at compile time. A service that cannot implement the interface (a third-party class) is tagged `roadrunner.reset` instead; the tag value is the method to call and defaults to `reset`:
+
+```neon
+services:
+    tracyPanel:
+        create: App\Debug\Panel
+        tags:
+            roadrunner.reset: flush   # calls ->flush(); `true` calls ->reset()
+```
+
+A tag method wins over the interface method. A tag naming a method the service type does not have fails the container compilation.
+
+- Only services the container has **already created** are reset (`Nette\DI\Container::isCreated()`); a service the request did not use is never instantiated by the reset.
+- Resets run after the `WorkerLifecycleHookInterface::afterIteration()` hook, so instrumentation still sees the state of the finished iteration.
+- A reset that throws is logged at `error` level with the worker logger, the remaining resets still run, and the response that was already sent is not affected. Because the state of the worker is then unknown, the worker leaves its loop and exits (logged at `warning`), and RoadRunner starts a replacement. Set `reset.stopOnFailure: false` to log and continue instead.
+- Built-in resets (`reset.builtin: true`): the debugging statistics of `Lsr\Caching\Cache` (`$hit`, `$miss`, `$loadedKeys`, which only ever grow in a worker) and the ORM identity map (`ModelRepository::clearInstances()`, which the workers already run before each iteration). Cached values, the cache storage, routes and model configuration are never touched. No built-in reset exists for `lsr/db`: connections and their query state are meant to persist, and idle connections are handled by the connection's `autoReconnect` option.
+
+### Memory guard
+
+After each iteration the worker compares `memory_get_usage(true)` with a fraction of PHP's `memory_limit`. When it is above, the worker finishes the current response, logs a `warning` with the usage, threshold and limit in bytes, leaves its loop and exits so RoadRunner starts a fresh worker.
+
+```neon
+roadrunner:
+    memoryGuard: 0.8     # default; a fraction in (0, 1]; null or false disables
+    reset:
+        builtin: true    # default
+        stopOnFailure: true  # default
+```
+
+The guard is disabled when `memory_limit` is `-1` (or `0`). It is a safety net, not a replacement for fixing leaks. Combine it with RoadRunner's own limits in `.rr.yaml`, which also cover leaks in native memory and workers that hang:
+
+```yaml
+http:
+  pool:
+    num_workers: 4
+    max_jobs: 1000            # recycle a worker after N requests
+    supervisor:
+      max_worker_memory: 128  # MB; RoadRunner replaces a bigger worker
+      exec_ttl: 60s           # kill a request that runs too long
+      ttl: 1h                 # recycle workers regardless of load
+```
+
+Mind that `max_worker_memory` is RSS in megabytes while `memory_limit` is the PHP heap; keep `memoryGuard` * `memory_limit` below it. The same options apply to the `jobs.pool`.
+
+Workers created by hand (without the extension) get the same behaviour by calling `setIterationGuard(new IterationGuard(new ServiceResetter($container, ['serviceName' => 'reset']), new MemoryGuard(0.8)))`.
+
 ## Logging
 
 **Available since `lsr/roadrunner 0.1.16`.** Check the installed version before using logger setters and the configuration below.
