@@ -177,9 +177,10 @@ class HttpWorker implements Worker
         $session = $this->app->session;
 
         try {
-            if ( ! $session->isInitialized()) {
-                $session->init();
-            }
+            // The session instance serves every request of this worker. State it already holds belongs to no request
+            // of this iteration: it was started before the first request (the DI setup), or by code that ran outside
+            // a request or after the previous one closed it. Resume the session of this request's cookie instead.
+            $session->init();
 
             $this->respond(
                 $this->app->run()
