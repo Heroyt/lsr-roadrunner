@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace TestCases;
 
 use Lsr\Core\App;
+use Lsr\Core\PreviousRequestState;
+use Lsr\Core\Requests\Request;
 use Lsr\Core\Translations;
 use Lsr\Interfaces\RequestInterface;
 use Lsr\Roadrunner\Workers\HttpWorker;
 use Nyholm\Psr7\Response;
+use Nyholm\Psr7\ServerRequest;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
 use ReflectionClass;
@@ -94,11 +97,26 @@ final class HttpWorkerSessionTest extends TestCase
         self::assertSame(['alice', 'bob'], $this->responses);
     }
 
-    private function request(?string $sessionId): RequestInterface {
-        $request = $this->createStub(RequestInterface::class);
-        $request->method('getCookieParams')->willReturn(
-            $sessionId === null ? [] : [CookieSession::COOKIE => $sessionId],
+    public function test_redirect_state_reaches_only_the_next_request(): void {
+        // A form submit redirected alice with a validation error.
+        $this->session->store[self::ALICE]['flash'] = [
+            PreviousRequestState::FLASH_KEY => ['errors' => ['validation error'], 'notices' => []],
+        ];
+
+        $afterRedirect = $this->request(self::ALICE);
+        $this->worker->handleRequest($afterRedirect);
+        $nextPage = $this->request(self::ALICE);
+        $this->worker->handleRequest($nextPage);
+
+        self::assertSame(['validation error'], $afterRedirect->getErrors());
+        self::assertSame([], $nextPage->getErrors());
+    }
+
+    private function request(?string $sessionId): Request {
+        return new Request(
+            new ServerRequest('GET', '/')->withCookieParams(
+                $sessionId === null ? [] : [CookieSession::COOKIE => $sessionId],
+            ),
         );
-        return $request;
     }
 }

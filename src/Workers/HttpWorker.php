@@ -8,6 +8,7 @@ use LogicException;
 use Lsr\Core\App;
 use Lsr\Core\Http\Lifecycle\RequestLifecycleHookInterface;
 use Lsr\Core\Http\Lifecycle\RequestLifecycleScopeInterface;
+use Lsr\Core\PreviousRequestState;
 use Lsr\Core\Requests\Exceptions\RouteNotFoundException;
 use Lsr\Core\Requests\Request;
 use Lsr\Core\Routing\Exceptions\AccessDeniedException;
@@ -181,6 +182,8 @@ class HttpWorker implements Worker
             // of this iteration: it was started before the first request (the DI setup), or by code that ran outside
             // a request or after the previous one closed it. Resume the session of this request's cookie instead.
             $session->init();
+            // The worker sets the request on App itself, which skips App::getRequest()'s restore.
+            PreviousRequestState::restoreFromSession($session, $request);
 
             $this->respond(
                 $this->app->run()
