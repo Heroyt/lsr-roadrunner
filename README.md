@@ -42,6 +42,8 @@ The default worker map is defined in [RoadrunnerExtension](src/DI/RoadrunnerExte
 
 The [HTTP worker](src/Workers/HttpWorker.php) converts incoming PSR requests using the application's `Lsr\Interfaces\RequestFactoryInterface`. The factory must return an LSR `RequestInterface`; the worker then sets that request on `App` and runs the application. The worker is long-lived, so application services must not assume that a new PHP process is created for every request. ORM instance caches are cleared between handled requests/tasks, but that does not reset arbitrary application state.
 
+The worker shares one session instance across its requests and calls its `init()` at the start of every request, even when the session is already initialized: state the instance held from before (set up by the DI container before the first request, or touched outside a request) never stands in for the session of the request's cookie. Session implementations must resume the cookie's session in `init()` and discard previously loaded data, as [`SessionInterface::init()`](https://github.com/Heroyt/lsr-interfaces/blob/master/src/Interfaces/SessionInterface.php) describes.
+
 ## Per-request state and memory
 
 A worker is a long-lived PHP process, so a service that keeps state of one request (a debug-bar collector, a request registry, a buffer) leaks it into every later request. Two mechanisms keep this under control; both run after every HTTP request and every job, once the response has been sent or the task acknowledged.
