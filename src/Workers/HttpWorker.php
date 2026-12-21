@@ -275,7 +275,16 @@ class HttpWorker implements Worker
         }
     }
 
-    private function respond(ResponseInterface $response): void {
+    /**
+     * Sends the response of the current request.
+     *
+     * Call it from a {@see handleRequest()} override to answer a request before the session starts (a health probe
+     * polled every few seconds must not create and store a session each time), then return without calling the
+     * parent. The request then skips the session, the application run, the request lifecycle hook and the translation
+     * update; the worker's iteration guard and worker lifecycle hook still run once the override returns. Respond at
+     * most once per request.
+     */
+    protected function respond(ResponseInterface $response): void {
         $this->psr7->respond($response);
         $this->response = $response;
     }

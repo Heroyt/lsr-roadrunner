@@ -44,6 +44,25 @@ The [HTTP worker](src/Workers/HttpWorker.php) converts incoming PSR requests usi
 
 The worker shares one session instance across its requests and calls its `init()` at the start of every request, even when the session is already initialized: state the instance held from before (set up by the DI container before the first request, or touched outside a request) never stands in for the session of the request's cookie. Session implementations must resume the cookie's session in `init()` and discard previously loaded data, as [`SessionInterface::init()`](https://github.com/Heroyt/lsr-interfaces/blob/master/src/Interfaces/SessionInterface.php) describes.
 
+### Answering before the session starts
+
+A request that must not create a session (a health probe polled every few seconds) can be answered by a subclass of the HTTP worker. Override `handleRequest()`, call the protected `respond(ResponseInterface)` and return without calling the parent:
+
+```php
+final class AppHttpWorker extends HttpWorker
+{
+    public function handleRequest(RequestInterface $request): void {
+        if ($request->getUri()->getPath() === '/health') {
+            $this->respond(new Response(200, body: 'ok'));
+            return;
+        }
+        parent::handleRequest($request);
+    }
+}
+```
+
+Such a request skips the session, the application run, the request lifecycle hook and the translation update. The iteration guard and the worker lifecycle hook still run after it. Respond at most once per request. Register the subclass in the `workers` configuration map to replace the default HTTP worker.
+
 ## Per-request state and memory
 
 A worker is a long-lived PHP process, so a service that keeps state of one request (a debug-bar collector, a request registry, a buffer) leaks it into every later request. Two mechanisms keep this under control; both run after every HTTP request and every job, once the response has been sent or the task acknowledged.
