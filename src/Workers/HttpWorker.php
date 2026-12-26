@@ -24,6 +24,7 @@ use Lsr\Roadrunner\Lifecycle\WorkerLifecycleHookInterface;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Nyholm\Psr7\Response;
 use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
 use Psr\Log\LoggerInterface;
 use Spiral\RoadRunner\Http\PSR7Worker;
 use Spiral\RoadRunner\Worker as RrWorker;
@@ -115,6 +116,8 @@ class HttpWorker implements Worker
     public function run(): void {
         $request = null;
         $this->stopRequested = false;
+        // Read before the first request, which replaces $_SERVER.
+        $processProxy = $_SERVER['HTTP_PROXY'] ?? null;
 
         try {
             while ( ! $this->stopRequested) {
@@ -126,7 +129,7 @@ class HttpWorker implements Worker
 
                 try {
                     try {
-                        $request = $this->psr7->waitRequest();
+                        $request = $this->waitRequest($processProxy);
                         if ($request === null) {
                             break;
                         }
@@ -161,6 +164,21 @@ class HttpWorker implements Worker
             }
         } finally {
             $this->workerStopped();
+        }
+    }
+
+    /**
+     * Waits for the next request and keeps the settings of the process environment in $_SERVER across requests.
+     */
+    private function waitRequest(mixed $processProxy): ?ServerRequestInterface {
+        try {
+            return $this->psr7->waitRequest();
+        } finally {
+            if ($processProxy === null) {
+                unset($_SERVER['HTTP_PROXY']);
+            } else {
+                $_SERVER['HTTP_PROXY'] = $processProxy;
+            }
         }
     }
 
