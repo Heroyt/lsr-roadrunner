@@ -104,7 +104,11 @@ class JobsWorker implements Worker
         // Clear static cache
         ModelRepository::clearInstances();
 
+        // The language a task selects is not the next one's: it is put back after the task.
+        $language = null;
+
         try {
+            $language = $this->app->translations->getLang();
             $name = $task->getName();
 
             $dispatcher = $this->app::getService($name);
@@ -137,6 +141,9 @@ class JobsWorker implements Worker
             $this->handleError($e);
         } finally {
             try {
+                if ($language !== null) {
+                    $this->app->translations->setLang($language);
+                }
                 $this->app->translations->updateTranslations();
             } catch (Throwable $translationException) {
                 $this->recordLifecycleException($scope, $translationException);
