@@ -2,7 +2,7 @@
   "name": "lsr/roadrunner",
   "license": "MIT",
   "description": "Laser framework roadrunner connection.",
-  "version": "0.1.24",
+  "version": "0.1.25",
   "repositories": [
     {
       "type": "composer",
